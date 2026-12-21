@@ -146,14 +146,13 @@ func (c *libcni) Load(opts ...Opt) error {
 
 // Status returns the status of CNI initialization.
 func (c *libcni) Status() error {
-	c.RLock()
-	defer c.RUnlock()
-	if err := c.ready(); err != nil {
+	networks, err := c.readyNetworks()
+	if err != nil {
 		return err
 	}
 	// STATUS is only called for CNI Version 1.1.0 or greater. It is ignored for previous versions.
-	for _, v := range c.networks {
-		err := c.cniConfig.GetStatusNetworkList(context.Background(), v.config)
+	for _, v := range networks {
+		err := v.cni.GetStatusNetworkList(context.Background(), v.config)
 
 		if err != nil {
 			return err
@@ -161,14 +160,6 @@ func (c *libcni) Status() error {
 	}
 
 	return nil
-}
-
-// Networks returns all the configured networks.
-// NOTE: Caller MUST NOT modify anything in the returned array.
-func (c *libcni) Networks() []*Network {
-	c.RLock()
-	defer c.RUnlock()
-	return append([]*Network{}, c.networks...)
 }
 
 // Setup setups the network in the namespace and returns a Result
@@ -181,16 +172,15 @@ func (c *libcni) Setup(ctx context.Context, id string, path string, opts ...Name
 	)
 	defer span.End()
 
-	c.RLock()
-	defer c.RUnlock()
-	if err := c.ready(); err != nil {
+	networks, err := c.readyNetworks()
+	if err != nil {
 		return nil, err
 	}
 	ns, err := newNamespace(id, path, opts...)
 	if err != nil {
 		return nil, err
 	}
-	result, err := c.attachNetworks(ctx, ns)
+	result, err := c.attachNetworks(ctx, networks, ns)
 	if err != nil {
 		return nil, err
 	}
@@ -207,25 +197,24 @@ func (c *libcni) SetupSerially(ctx context.Context, id string, path string, opts
 	)
 	defer span.End()
 
-	c.RLock()
-	defer c.RUnlock()
-	if err := c.ready(); err != nil {
+	networks, err := c.readyNetworks()
+	if err != nil {
 		return nil, err
 	}
 	ns, err := newNamespace(id, path, opts...)
 	if err != nil {
 		return nil, err
 	}
-	result, err := c.attachNetworksSerially(ctx, ns)
+	result, err := c.attachNetworksSerially(ctx, networks, ns)
 	if err != nil {
 		return nil, err
 	}
 	return c.createResult(result)
 }
 
-func (c *libcni) attachNetworksSerially(ctx context.Context, ns *Namespace) ([]*types100.Result, error) {
+func (c *libcni) attachNetworksSerially(ctx context.Context, networks []*Network, ns *Namespace) ([]*types100.Result, error) {
 	var results []*types100.Result
-	for _, network := range c.networks {
+	for _, network := range networks {
 		r, err := func() (*types100.Result, error) {
 			ctx, span := tracer().Start(ctx, "cni.attachNetworksSerially",
 				trace.WithAttributes(
@@ -265,13 +254,13 @@ func asynchAttach(ctx context.Context, index int, n *Network, ns *Namespace, wg 
 	rc <- asynchAttachResult{index: index, res: r, err: err}
 }
 
-func (c *libcni) attachNetworks(ctx context.Context, ns *Namespace) ([]*types100.Result, error) {
+func (c *libcni) attachNetworks(ctx context.Context, networks []*Network, ns *Namespace) ([]*types100.Result, error) {
 	var wg sync.WaitGroup
 	var firstError error
-	results := make([]*types100.Result, len(c.networks))
+	results := make([]*types100.Result, len(networks))
 	rc := make(chan asynchAttachResult)
 
-	for i, network := range c.networks {
+	for i, network := range networks {
 		wg.Add(1)
 		go func(i int, network *Network) {
 			ctx, span := tracer().Start(ctx, "cni.asynchAttach",
@@ -286,7 +275,7 @@ func (c *libcni) attachNetworks(ctx context.Context, ns *Namespace) ([]*types100
 		}(i, network)
 	}
 
-	for range c.networks {
+	for range networks {
 		rs := <-rc
 		if rs.err != nil && firstError == nil {
 			firstError = rs.err
@@ -308,16 +297,15 @@ func (c *libcni) Remove(ctx context.Context, id string, path string, opts ...Nam
 	)
 	defer span.End()
 
-	c.RLock()
-	defer c.RUnlock()
-	if err := c.ready(); err != nil {
+	networks, err := c.readyNetworks()
+	if err != nil {
 		return err
 	}
 	ns, err := newNamespace(id, path, opts...)
 	if err != nil {
 		return err
 	}
-	for _, network := range c.networks {
+	for _, network := range networks {
 		if err := network.Remove(ctx, ns); err != nil {
 			// Based on CNI spec v0.7.0, empty network namespace is allowed to
 			// do best effort cleanup. However, it is not handled consistently
@@ -346,16 +334,15 @@ func (c *libcni) Check(ctx context.Context, id string, path string, opts ...Name
 	)
 	defer span.End()
 
-	c.RLock()
-	defer c.RUnlock()
-	if err := c.ready(); err != nil {
+	networks, err := c.readyNetworks()
+	if err != nil {
 		return err
 	}
 	ns, err := newNamespace(id, path, opts...)
 	if err != nil {
 		return err
 	}
-	for _, network := range c.networks {
+	for _, network := range networks {
 		err := network.Check(ctx, ns)
 		if err != nil {
 			return err
@@ -397,6 +384,25 @@ func (c *libcni) GetConfig() *ConfigResult {
 
 func (c *libcni) reset() {
 	c.networks = nil
+}
+
+// readyNetworks returns a copy of the configured networks, or an error if
+// there are not enough of them for CNI to be considered initialized.
+//
+// Plugin invocations can take a long time, so callers must run them on the
+// returned slice and not while holding the lock. Otherwise a pending Load
+// blocks every later reader, including Status. Each Network carries its own
+// CNI handle and config, so the copy stays valid if Load replaces the
+// networks afterwards. An operation that has started therefore finishes
+// against the networks it started with, and only operations that start after
+// Load returns see the new configuration.
+func (c *libcni) readyNetworks() ([]*Network, error) {
+	c.RLock()
+	defer c.RUnlock()
+	if err := c.ready(); err != nil {
+		return nil, err
+	}
+	return append([]*Network{}, c.networks...), nil
 }
 
 func (c *libcni) ready() error {
