@@ -68,7 +68,13 @@ type Config struct {
 // structured data containing the interface configuration for each of the
 // interfaces created in the namespace. It returns an error if validation of
 // results fails, or if a network could not be found.
+//
+// It takes the read lock itself because it reads the interface prefix. Callers
+// must not hold the lock, and should call it only after the plugins have
+// returned so the lock is never held across a plugin invocation.
 func (c *libcni) createResult(results []*types100.Result) (*Result, error) {
+	c.RLock()
+	defer c.RUnlock()
 	r := &Result{
 		Interfaces: make(map[string]*Config),
 		raw:        results,

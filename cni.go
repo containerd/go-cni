@@ -162,14 +162,6 @@ func (c *libcni) Status() error {
 	return nil
 }
 
-// Networks returns all the configured networks.
-// NOTE: Caller MUST NOT modify anything in the returned array.
-func (c *libcni) Networks() []*Network {
-	c.RLock()
-	defer c.RUnlock()
-	return append([]*Network{}, c.networks...)
-}
-
 // Setup setups the network in the namespace and returns a Result
 func (c *libcni) Setup(ctx context.Context, id string, path string, opts ...NamespaceOpts) (*Result, error) {
 	ctx, span := tracer().Start(ctx, "cni.Setup", // starting new span as a child of the callers current span in ctx
@@ -192,10 +184,6 @@ func (c *libcni) Setup(ctx context.Context, id string, path string, opts ...Name
 	if err != nil {
 		return nil, err
 	}
-	// createResult reads the interface prefix, so take the lock again, but
-	// only for as long as it needs. By now the plugins have all returned.
-	c.RLock()
-	defer c.RUnlock()
 	return c.createResult(result)
 }
 
@@ -221,10 +209,6 @@ func (c *libcni) SetupSerially(ctx context.Context, id string, path string, opts
 	if err != nil {
 		return nil, err
 	}
-	// createResult reads the interface prefix, so take the lock again, but
-	// only for as long as it needs. By now the plugins have all returned.
-	c.RLock()
-	defer c.RUnlock()
 	return c.createResult(result)
 }
 
